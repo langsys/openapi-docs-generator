@@ -357,6 +357,9 @@ class OpenApiGenerator
             }
         }
 
+        // A #[DataMap]'s example shows its value schema as the document keeps it.
+        $this->dtoSchemaBuilder->fillDataMapExamples($this->openApi->components->schemas);
+
         $this->mergeErrorResponses();
     }
 

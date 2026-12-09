@@ -9,6 +9,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use Langsys\OpenApiDocsGenerator\Data\ErrorDefinition;
 use Langsys\OpenApiDocsGenerator\Exceptions\OpenApiDocsException;
+use Langsys\OpenApiDocsGenerator\Generators\Attributes\DataMap;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\Description;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\EnvelopeField;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\Example;
@@ -17,6 +18,7 @@ use Langsys\OpenApiDocsGenerator\Generators\Attributes\ItemType;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\Omit;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\OneOfItemsFrom;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\OpenApiAttribute;
+use Langsys\OpenApiDocsGenerator\Support\SchemaExample;
 use OpenApi\Annotations as OA;
 use OpenApi\Generator as OpenApiGenerator;
 use ReflectionAttribute;
@@ -82,6 +84,14 @@ class DtoSchemaBuilder
 
     /** @var array<string, array<int, object>> */
     private array $oneOfGroups = [];
+
+    /**
+     * Every `#[DataMap]` property built, by object id: its example key and value schema,
+     * for fillDataMapExamples() to fill in the example once every schema exists.
+     *
+     * @var array<int, array{property: OA\Property, key: string, ref: string}>
+     */
+    private array $dataMaps = [];
 
     /**
      * Default `errors` config other than the envelope field names, which
@@ -169,6 +179,7 @@ class DtoSchemaBuilder
         ['classes' => $classes, 'catalogs' => $catalogs] = $this->discoverTypes();
         $this->oneOfGroups = $this->discoverOneOfGroups($classes);
         $this->errorDefinitions = [];
+        $this->dataMaps = [];
 
         foreach ($classes as $className) {
             if ($this->isErrorClass($className)) {
@@ -193,6 +204,8 @@ class DtoSchemaBuilder
         }
 
         $schemas = array_merge($schemas, $this->buildOneOfItemSchemas());
+
+        $this->fillDataMapExamples($schemas);
 
         // The error-code enum is not built here: OpenApiGenerator builds it with
         // buildErrorCodeSchema() once it knows which errors the operations reference.
@@ -395,6 +408,10 @@ class DtoSchemaBuilder
             $this->assertArrayExampleFits($property, $collectionOf, $attributes);
         }
 
+        if ($memberType === null && ! $attributes->omit && $attributes->dataMap !== null) {
+            $this->assertDataMapFits($property, $typeName, $collectionOf, $attributes);
+        }
+
         $hasDefault = $defaultValue !== null || $this->propertyHasDefault($property);
         // The declared type, not the member a union resolves to: `string|array|null` allows null.
         $nullable = ($memberType ?? $property->getType())->allowsNull();
@@ -410,6 +427,7 @@ class DtoSchemaBuilder
             'description' => $attributes->description,
             'collectionOf' => $collectionOf,
             'groupedCollection' => $attributes->groupedCollection,
+            'dataMap' => $attributes->dataMap,
             'oneOfItemsFrom' => $attributes->oneOfItemsFrom,
             'envelopeField' => $attributes->envelopeField,
             'format' => $attributes->format,
@@ -468,6 +486,65 @@ class DtoSchemaBuilder
         if (! $isMap && ! array_is_list($example)) {
             throw new OpenApiDocsException(sprintf(
                 '%s has keys, but the property is documented as a list; declare it `@var array<string, T>` to document an object.',
+                $where,
+            ));
+        }
+    }
+
+    /**
+     * `#[DataMap]` documents a string map of one Data object per key, so the property has
+     * to take an array or a data collection, name its value class (`@var array<string,
+     * SomeData>`, or `#[DataCollectionOf]`, which leaves the keys to the data), with string
+     * keys when the docblock names it, and can't also be a `#[GroupedCollection]` (a list
+     * per key) or `#[OneOfItemsFrom]` (a list of variants). The example key can't be `'0'`,
+     * which PHP turns into a list index, so the example would be a JSON array.
+     *
+     * @throws OpenApiDocsException
+     */
+    private function assertDataMapFits(ReflectionProperty $property, string $typeName, ?string $collectionOf, object $attributes): void
+    {
+        $where = sprintf('#[DataMap] on %s::$%s', $property->getDeclaringClass()->getName(), $property->getName());
+
+        $conflict = match (true) {
+            $attributes->groupedCollection !== null => '#[GroupedCollection] a list per key',
+            $attributes->oneOfItemsFrom !== null => '#[OneOfItemsFrom] a list of variants',
+            default => null,
+        };
+
+        if ($conflict !== null) {
+            throw new OpenApiDocsException(sprintf(
+                '%s documents one object per key, and %s; keep the one the property holds.',
+                $where,
+                $conflict,
+            ));
+        }
+
+        if ($typeName !== 'array' && ! str_contains($typeName, 'DataCollection')) {
+            throw new OpenApiDocsException(sprintf(
+                '%s documents a map, but the property is a `%s`; declare it `array` with `@var array<string, SomeData>`.',
+                $where,
+                $typeName,
+            ));
+        }
+
+        if ($collectionOf === null) {
+            throw new OpenApiDocsException(sprintf(
+                '%s documents one Data object per key, but the property names no Data value class; declare it `@var array<string, SomeData>`.',
+                $where,
+            ));
+        }
+
+        if ($attributes->collectionOf === null
+            && ! preg_match('/@var\s+(?:array|Collection)<\s*string\s*,/', (string) $property->getDocComment())) {
+            throw new OpenApiDocsException(sprintf(
+                '%s documents a string map, but its `@var` declares a list; declare it `@var array<string, SomeData>`.',
+                $where,
+            ));
+        }
+
+        if ($attributes->dataMap === '0') {
+            throw new OpenApiDocsException(sprintf(
+                "%s has the example key '0', which PHP turns into a list index, so the example would be a JSON array; use another key.",
                 $where,
             ));
         }
@@ -558,6 +635,7 @@ class DtoSchemaBuilder
             'description' => '',
             'collectionOf' => null,
             'groupedCollection' => null,
+            'dataMap' => null,
             'oneOfItemsFrom' => null,
             'envelopeField' => false,
             'format' => null,
@@ -580,6 +658,8 @@ class DtoSchemaBuilder
                 $result->description = $instance->content;
             } elseif ($instance instanceof GroupedCollection) {
                 $result->groupedCollection = $instance->content;
+            } elseif ($instance instanceof DataMap) {
+                $result->dataMap = $instance->exampleKey;
             } elseif ($instance instanceof OneOfItemsFrom) {
                 $result->oneOfItemsFrom = $instance->group;
             } elseif ($instance instanceof DataCollectionOf) {
@@ -954,12 +1034,17 @@ class DtoSchemaBuilder
 
     /**
      * Build a property for a DataCollection with #[DataCollectionOf].
-     * May also be a GroupedCollection if #[GroupedCollection] is present.
+     * May also be a GroupedCollection if #[GroupedCollection] is present, or a DataMap
+     * if #[DataMap] is.
      */
     private function buildDataCollectionProperty(object $meta): OA\Property
     {
         $refClass = $meta->collectionOf;
         $refSchemaName = $this->resolveSchemaName($refClass);
+
+        if ($meta->dataMap !== null) {
+            return $this->buildDataMapProperty($meta, $refSchemaName);
+        }
 
         // If grouped collection: type object with additionalProperties containing array of $ref items
         if ($meta->groupedCollection !== null) {
@@ -1005,6 +1090,83 @@ class DtoSchemaBuilder
         }
 
         return new OA\Property($props);
+    }
+
+    /**
+     * Build a property for a `#[DataMap]`: an object whose every key holds one object of
+     * the value's schema. fillDataMapExamples() adds the example once that schema exists.
+     */
+    private function buildDataMapProperty(object $meta, string $refSchemaName): OA\Property
+    {
+        $props = [
+            'property' => $meta->name,
+            'type' => 'object',
+            'additionalProperties' => new OA\AdditionalProperties([
+                'ref' => '#/components/schemas/' . $refSchemaName,
+            ]),
+        ];
+
+        if ($meta->description) {
+            $props['description'] = $meta->description;
+        }
+
+        $property = new OA\Property($props);
+        $this->dataMaps[spl_object_id($property)] = ['property' => $property, 'key' => $meta->dataMap, 'ref' => $refSchemaName];
+
+        return $property;
+    }
+
+    /**
+     * Give each `#[DataMap]` property among these schemas' properties the example its
+     * value schema advertises, under the attribute's key, read off these same schemas:
+     * buildAll() calls it with the schemas it built, and the generator again with the
+     * document's once they're merged, where a hand-written schema or the first DTO of a
+     * name wins. A map inside a value shows in the outer example, a map of its own kind
+     * stops there rather than recursing, and one whose value advertises nothing gets no
+     * example.
+     *
+     * @param  iterable<OA\Schema>  $schemas
+     */
+    public function fillDataMapExamples(iterable $schemas): void
+    {
+        if ($this->dataMaps === []) {
+            return;
+        }
+
+        $schemas = is_array($schemas) ? $schemas : iterator_to_array($schemas, false);
+        $maps = [];
+        $mapKeys = [];
+
+        foreach ($schemas as $schema) {
+            if ($schema->schema === OpenApiGenerator::UNDEFINED || ! is_array($schema->properties)) {
+                continue;
+            }
+
+            foreach ($schema->properties as $property) {
+                $map = $this->dataMaps[spl_object_id($property)] ?? null;
+
+                if ($map !== null && $map['property'] === $property) {
+                    $mapKeys[$schema->schema][$property->property] = $map['key'];
+                    $maps[] = $map;
+                    // Computed afresh below, so an earlier pass can't show through.
+                    $property->example = OpenApiGenerator::UNDEFINED;
+                }
+            }
+        }
+
+        if ($maps === []) {
+            return;
+        }
+
+        $examples = SchemaExample::fromSchemas($schemas, $mapKeys);
+
+        foreach ($maps as ['property' => $property, 'key' => $key, 'ref' => $ref]) {
+            $value = $examples->ofSchema($ref);
+
+            if ($value !== null) {
+                $property->example = [$key => $value];
+            }
+        }
     }
 
     /**

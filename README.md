@@ -13,6 +13,7 @@ Generate OpenAPI 3.x documentation directly from [Spatie Laravel Data](https://s
   - [#\[Description\]](#description)
   - [#\[Omit\]](#omit)
   - [#\[GroupedCollection\]](#groupedcollection)
+  - [#\[DataMap\]](#datamap)
   - [#\[ItemType\] / #\[OneOfItemsFrom\]](#itemtype--oneofitemsfrom)
   - [#\[QueryParameters\]](#queryparameters)
 - [Supported Property Types](#supported-property-types)
@@ -266,7 +267,58 @@ Produces:
 }
 ```
 
-When combined with a typed collection (via `@var` docblock or `#[DataCollectionOf]`), it produces a dictionary-of-arrays structure instead. See [Collections](#collections) for details.
+When combined with a typed collection (via `@var` docblock or `#[DataCollectionOf]`), it produces a dictionary-of-arrays structure instead. See [Collections](#collections) for details. For a map whose every key holds a single object, use [`#[DataMap]`](#datamap).
+
+### `#[DataMap]`
+
+Mark a string map whose every key holds **one** Data object, such as locales by code. Declare the value class in the `@var` docblock (or with `#[DataCollectionOf]` on a `DataCollection`). The argument is the key used in the example.
+
+```php
+use Langsys\OpenApiDocsGenerator\Generators\Attributes\DataMap;
+use Langsys\OpenApiDocsGenerator\Generators\Attributes\Example;
+
+class AddressFormsResource extends Data
+{
+    public function __construct(
+        /** @var array<string, AddressFormLocaleResource> */
+        #[DataMap('es-cr')]
+        public array $locales,
+    ) {}
+}
+
+class AddressFormLocaleResource extends Data
+{
+    public function __construct(
+        #[Example('es')]
+        public string $language,
+        #[Example(['tu', 'vos', 'usted'])]
+        public array $offered,
+    ) {}
+}
+```
+
+Produces:
+
+```json
+{
+  "locales": {
+    "type": "object",
+    "additionalProperties": { "$ref": "#/components/schemas/AddressFormLocale" },
+    "example": {
+      "es-cr": { "language": "es", "offered": ["tu", "vos", "usted"] }
+    }
+  }
+}
+```
+
+The example is built from the examples `AddressFormLocale` advertises in the generated document (a hand-written schema of that name included), so it shows the same values, including any map inside it. References inside the value are followed four levels deep, which keeps the example readable when resources refer to each other. A map whose value advertises no example gets none.
+
+`#[DataMap]` documents one object per key, while `#[GroupedCollection]` documents a list per key, so a property takes one or the other. Generation fails if `#[DataMap]` is:
+
+- on a property that isn't an `array` or data collection;
+- on a property with no Data value class (for example `@var array<string, string>`) or with list keys (`@var SomeData[]`, `@var array<int, SomeData>`);
+- combined with `#[GroupedCollection]` or `#[OneOfItemsFrom]`;
+- given the key `'0'`, which PHP turns into a list index, so the example would be a JSON array.
 
 ### `#[ItemType]` / `#[OneOfItemsFrom]`
 
@@ -862,7 +914,7 @@ class ValidationFailedError extends ApiError
 // => { status, data, error: { message, code, errors: { <field>: [string] } } }
 ```
 
-A `@var array<string, T>` docblock on an `array` property is emitted as an `object` with `additionalProperties` (T scalar, `T[]`, or `mixed` for a free-form object); other arrays stay lists.
+A `@var array<string, T>` docblock on an `array` property is emitted as an `object` with `additionalProperties` (T scalar, `T[]`, or `mixed` for a free-form object; a Data class T on a property marked [`#[DataMap]`](#datamap)); other arrays stay lists.
 
 Field names are configurable per documentation set under `errors`, so each app can keep its own naming. A `null` name omits that field. Unknown keys and duplicate names fail generation, so a typo cannot silently fall back to a default:
 

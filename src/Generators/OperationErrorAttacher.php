@@ -18,6 +18,7 @@ use Langsys\OpenApiDocsGenerator\Exceptions\OpenApiDocsException;
 use Langsys\OpenApiDocsGenerator\Filters\MiddlewareFilter;
 use Langsys\OpenApiDocsGenerator\Generators\Attributes\Throws;
 use Langsys\OpenApiDocsGenerator\Support\OperationAction;
+use Langsys\OpenApiDocsGenerator\Support\SchemaExample;
 use OpenApi\Annotations as OA;
 use OpenApi\Generator;
 use Psr\Log\LoggerInterface;
@@ -80,8 +81,8 @@ class OperationErrorAttacher
     /** Set per attach() pass: the contract, for precise messages about undocumented classes. */
     private ?ErrorContract $contract = null;
 
-    /** Set per attach() pass: serialized component schemas by name, for building example bodies. */
-    private array $schemaIndex = [];
+    /** Set per attach() pass: the examples the document's component schemas advertise. */
+    private ?SchemaExample $examples = null;
 
     /**
      * @param  RouteResolver|null  $routeResolver  Needed for middleware and not-found rules;
@@ -140,7 +141,7 @@ class OperationErrorAttacher
             $this->definitions[$definition->identifier()] = $definition;
         }
 
-        $this->schemaIndex = $this->indexSchemas($openapi);
+        $this->examples = SchemaExample::fromOpenApi($openapi);
 
         if ($openapi->paths === Generator::UNDEFINED || ! is_array($openapi->paths)) {
             return 0;
@@ -241,33 +242,6 @@ class OperationErrorAttacher
     }
 
     /**
-     * Serialize the document's component schemas by name, so an example body can be
-     * built from the examples those schemas already advertise.
-     *
-     * @return array<string, array<string, mixed>>
-     */
-    private function indexSchemas(OA\OpenApi $openapi): array
-    {
-        if ($openapi->components === Generator::UNDEFINED
-            || $openapi->components->schemas === Generator::UNDEFINED
-            || ! is_array($openapi->components->schemas)) {
-            return [];
-        }
-
-        $index = [];
-
-        foreach ($openapi->components->schemas as $schema) {
-            $name = $schema->schema ?? Generator::UNDEFINED;
-
-            if (is_string($name) && $name !== '' && $name !== Generator::UNDEFINED) {
-                $index[$name] = json_decode(json_encode($schema), true);
-            }
-        }
-
-        return $index;
-    }
-
-    /**
      * An example error object for one error, taken from the examples its `{Name}Body`
      * schema already advertises: the filled message, the code, the template, its params
      * and its typed details. A property with no example of its own (a free-form object
@@ -278,79 +252,11 @@ class OperationErrorAttacher
      */
     private function errorObjectExample(ErrorDefinition $definition): array
     {
-        $body = $this->schemaIndex[$definition->bodySchemaName] ?? null;
-        $example = $body === null ? null : $this->exampleFromSchema($body, []);
+        $example = $this->examples?->ofSchema($definition->bodySchemaName);
 
         return is_array($example) && $example !== []
             ? $example
             : $this->envelope->exampleErrorObject($definition);
-    }
-
-    /**
-     * The example value a serialized schema describes: its own `example`, a one-item
-     * list of its items' example, an object of its properties' examples, or the example
-     * of what it references.
-     *
-     * An array property carries its example on `items`, the only place a scalar
-     * `#[Example]` can sit, so a list of one is what the schema actually advertises.
-     *
-     * @param  array<string, mixed>  $schema
-     * @param  array<int, string>  $seen  Refs already followed, so a cycle can't recurse forever.
-     */
-    private function exampleFromSchema(array $schema, array $seen): mixed
-    {
-        if (array_key_exists('example', $schema)) {
-            return $schema['example'];
-        }
-
-        if (isset($schema['$ref']) && is_string($schema['$ref'])) {
-            $ref = $schema['$ref'];
-
-            if (in_array($ref, $seen, true)) {
-                return null;
-            }
-
-            $name = substr($ref, strrpos($ref, '/') + 1);
-            $target = $this->schemaIndex[$name] ?? null;
-
-            return $target === null ? null : $this->exampleFromSchema($target, [...$seen, $ref]);
-        }
-
-        if (isset($schema['allOf']) && is_array($schema['allOf'])) {
-            $merged = [];
-
-            foreach ($schema['allOf'] as $part) {
-                $value = is_array($part) ? $this->exampleFromSchema($part, $seen) : null;
-
-                if (is_array($value)) {
-                    $merged = [...$merged, ...$value];
-                }
-            }
-
-            return $merged === [] ? null : $merged;
-        }
-
-        if (isset($schema['items']) && is_array($schema['items'])) {
-            $item = $this->exampleFromSchema($schema['items'], $seen);
-
-            return $item === null ? null : [$item];
-        }
-
-        if (isset($schema['properties']) && is_array($schema['properties'])) {
-            $object = [];
-
-            foreach ($schema['properties'] as $name => $property) {
-                $value = is_array($property) ? $this->exampleFromSchema($property, $seen) : null;
-
-                if ($value !== null) {
-                    $object[$name] = $value;
-                }
-            }
-
-            return $object === [] ? null : $object;
-        }
-
-        return null;
     }
 
     /**
