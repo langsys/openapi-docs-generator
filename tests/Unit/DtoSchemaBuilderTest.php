@@ -5,6 +5,7 @@ use Langsys\OpenApiDocsGenerator\Functions\CustomFunctions;
 use Langsys\OpenApiDocsGenerator\Exceptions\OpenApiDocsException;
 use Langsys\OpenApiDocsGenerator\Generators\DtoSchemaBuilder;
 use Langsys\OpenApiDocsGenerator\Generators\ExampleGenerator;
+use Langsys\OpenApiDocsGenerator\Tests\Data\LimitsRequest;
 use OpenApi\Annotations as OA;
 use OpenApi\Generator;
 
@@ -637,4 +638,30 @@ PHP);
         array_map('unlink', glob($dir . '/*'));
         rmdir($dir);
     });
+});
+
+test('a validation bound is the limit of the schema type Laravel applies it to', function () {
+    $schemas = collect($this->builder->buildAll())->keyBy(fn (OA\Schema $schema) => $schema->schema);
+    $properties = collect($schemas['LimitsRequest']->properties)->keyBy('property');
+
+    expect($properties['name']->minLength)->toBe(5)
+        ->and($properties['name']->maxLength)->toBe(100)
+        ->and($properties['records_per_page']->minimum)->toBe(1)
+        ->and($properties['records_per_page']->maximum)->toBe(500)
+        ->and($properties['multiplier']->minimum)->toBe(0.5)
+        ->and($properties['multiplier']->maximum)->toBe(2.5)
+        ->and($properties['tags']->maxItems)->toBe(10)
+        ->and($properties['tags']->minItems)->toBe(Generator::UNDEFINED)
+        ->and($properties['country']->minLength)->toBe(2)
+        ->and($properties['country']->maxLength)->toBe(2)
+        ->and($properties['status']->maxLength)->toBe(Generator::UNDEFINED)
+        ->and($properties['status']->maximum)->toBe(Generator::UNDEFINED);
+});
+
+test('a query parameter carries the bound too', function () {
+    $parameters = collect($this->builder->buildQueryParameters(LimitsRequest::class))->keyBy('name');
+
+    expect($parameters['records_per_page']->schema->minimum)->toBe(1)
+        ->and($parameters['records_per_page']->schema->maximum)->toBe(500)
+        ->and($parameters['name']->schema->maxLength)->toBe(100);
 });
