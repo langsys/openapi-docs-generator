@@ -33,9 +33,13 @@ use Spatie\LaravelData\Attributes\DataCollectionOf;
 use Spatie\LaravelData\Attributes\FromRouteParameter;
 use Spatie\LaravelData\Attributes\FromRouteParameterProperty;
 use Spatie\LaravelData\Attributes\InjectsPropertyValue;
+use Spatie\LaravelData\Attributes\Validation\Between;
 use Spatie\LaravelData\Attributes\Validation\Date;
 use Spatie\LaravelData\Attributes\Validation\DateFormat;
 use Spatie\LaravelData\Attributes\Validation\Email;
+use Spatie\LaravelData\Attributes\Validation\Max;
+use Spatie\LaravelData\Attributes\Validation\Min;
+use Spatie\LaravelData\Attributes\Validation\Size;
 use Spatie\LaravelData\Attributes\Validation\Url;
 use Spatie\LaravelData\Attributes\Validation\Uuid;
 use Spatie\LaravelData\Support\DataConfig;
@@ -487,6 +491,8 @@ class DtoSchemaBuilder
             'format' => $attributes->format,
             'dateFormats' => $attributes->dateFormats,
             'exactDateFormat' => $attributes->exactDateFormat,
+            'minimum' => $attributes->minimum,
+            'maximum' => $attributes->maximum,
             'docComment' => $property->getDocComment() ?: null,
             'defaultValue' => $defaultValue,
             'hasDefault' => $hasDefault,
@@ -695,6 +701,8 @@ class DtoSchemaBuilder
             'format' => null,
             'dateFormats' => [],
             'exactDateFormat' => false,
+            'minimum' => null,
+            'maximum' => null,
         ];
         $dateFormat = null;
 
@@ -720,6 +728,8 @@ class DtoSchemaBuilder
                 $result->collectionOf = $instance->class;
             } elseif ($instance instanceof DateFormat) {
                 $dateFormat = $instance;
+            } elseif ($instance instanceof Min || $instance instanceof Max || $instance instanceof Between || $instance instanceof Size) {
+                $this->readLimits($instance, $result);
             } elseif (($format = $this->validationFormat($instance)) !== null) {
                 $result->format = $format;
             }
@@ -820,6 +830,30 @@ class DtoSchemaBuilder
             'email' => $faker->safeEmail(),
             'uri' => $faker->url(),
         };
+    }
+
+    /**
+     * The bounds #[Min], #[Max], #[Between] or #[Size] (subclasses included) put on a value, kept
+     * as numbers; a bound read at runtime (a route parameter, the authenticated user) is left
+     * out, since the docs can't know it.
+     */
+    private function readLimits(Min|Max|Between|Size $attribute, object $result): void
+    {
+        $parameters = $attribute->parameters();
+        [$minimum, $maximum] = match (true) {
+            $attribute instanceof Min => [$parameters[0], null],
+            $attribute instanceof Max => [null, $parameters[0]],
+            $attribute instanceof Between => [$parameters[0], $parameters[1]],
+            default => [$parameters[0], $parameters[0]],
+        };
+
+        if (is_int($minimum) || is_float($minimum)) {
+            $result->minimum = $minimum;
+        }
+
+        if (is_int($maximum) || is_float($maximum)) {
+            $result->maximum = $maximum;
+        }
     }
 
     /**
@@ -935,7 +969,38 @@ class DtoSchemaBuilder
             $property->nullable = true;
         }
 
+        $this->applyLimits($property, $meta);
+
         return $property;
+    }
+
+    /**
+     * A #[Min]/#[Max]/#[Between]/#[Size] bound, in the keywords the schema's type reads it as, the
+     * way Laravel applies the rule: a string's length, a number's value, a list's count. A nested
+     * object, an enum or a string map takes none.
+     */
+    private function applyLimits(OA\Property $property, object $meta): void
+    {
+        [$minimumKeyword, $maximumKeyword] = match (true) {
+            $property->type === 'string' && $property->enum === OpenApiGenerator::UNDEFINED => ['minLength', 'maxLength'],
+            in_array($property->type, ['integer', 'number'], true) => ['minimum', 'maximum'],
+            $property->type === 'array' => ['minItems', 'maxItems'],
+            default => [null, null],
+        };
+
+        if ($minimumKeyword === null) {
+            return;
+        }
+
+        $asLength = $minimumKeyword !== 'minimum';
+
+        if ($meta->minimum !== null) {
+            $property->{$minimumKeyword} = $asLength ? (int) $meta->minimum : $meta->minimum;
+        }
+
+        if ($meta->maximum !== null) {
+            $property->{$maximumKeyword} = $asLength ? (int) $meta->maximum : $meta->maximum;
+        }
     }
 
     /**
