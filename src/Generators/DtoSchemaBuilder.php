@@ -98,6 +98,15 @@ class DtoSchemaBuilder
     private array $dataMaps = [];
 
     /**
+     * The Data classes a request carries inside it, as keys: a request's own schema lists what it
+     * needs, and so does every object it holds (a row of a list, a nested settings object), since
+     * a client fills those in too.
+     *
+     * @var array<string, true>
+     */
+    private array $inputClasses = [];
+
+    /**
      * Default `errors` config other than the envelope field names, which
      * ErrorEnvelope owns (`response_fields`, `error_fields`).
      */
@@ -184,6 +193,7 @@ class DtoSchemaBuilder
         $this->oneOfGroups = $this->discoverOneOfGroups($classes);
         $this->errorDefinitions = [];
         $this->dataMaps = [];
+        $this->inputClasses = $this->discoverInputClasses($classes);
 
         foreach ($classes as $className) {
             if ($this->isErrorClass($className)) {
@@ -260,8 +270,8 @@ class DtoSchemaBuilder
             'properties' => $properties,
         ];
 
-        // Only include required for request schemas (matching v1 behavior)
-        if ($isRequest && !empty($required)) {
+        // A request lists what it needs, and so does every object inside one; a response doesn't
+        if (($isRequest || isset($this->inputClasses[$className])) && !empty($required)) {
             $schemaProps['required'] = $required;
         }
 
@@ -372,6 +382,50 @@ class DtoSchemaBuilder
      *
      * @return ReflectionProperty[]
      */
+    /**
+     * Every discovered class reachable from a request through its properties: a Data-typed
+     * property, or the items of a collection, at any depth.
+     *
+     * @param  string[]  $classes
+     * @return array<string, true>
+     */
+    private function discoverInputClasses(array $classes): array
+    {
+        $known = array_flip($classes);
+        $pending = array_values(array_filter($classes, fn (string $className) => str_contains($className, 'Request') && ! $this->isErrorClass($className)));
+        $found = [];
+
+        while ($pending !== []) {
+            $reflection = new ReflectionClass(array_pop($pending));
+
+            foreach ($this->getClassProperties($reflection) as $property) {
+                foreach ($this->nestedClassesOf($property) as $nested) {
+                    if (isset($known[$nested]) && ! isset($found[$nested])) {
+                        $found[$nested] = true;
+                        $pending[] = $nested;
+                    }
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * The classes a property holds: its declared types and the items of a collection.
+     *
+     * @return string[]
+     */
+    private function nestedClassesOf(ReflectionProperty $property): array
+    {
+        $type = $property->getType();
+        $types = $type instanceof ReflectionNamedType ? [$type] : ($type?->getTypes() ?? []);
+        $names = array_map(fn ($member) => $member->getName(), array_filter($types, fn ($member) => $member instanceof ReflectionNamedType && ! $member->isBuiltin()));
+        $collectionOf = $this->parseAttributes($property->getAttributes())->collectionOf ?? $this->resolveCollectionOfFromDocBlock($property);
+
+        return array_values(array_filter([...$names, $collectionOf], fn (?string $name) => $name !== null));
+    }
+
     private function getClassProperties(ReflectionClass $reflection): array
     {
         return $reflection->getProperties(ReflectionProperty::IS_PUBLIC);

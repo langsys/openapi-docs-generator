@@ -640,6 +640,20 @@ PHP);
     });
 });
 
+test('an object inside a request lists what it needs, as the request does', function () {
+    $schemas = collect($this->builder->buildAll())->keyBy(fn (OA\Schema $schema) => $schema->schema);
+
+    expect($schemas['NestedRowsRequest']->required)->toBe(['rows', 'settings'])
+        ->and($schemas['NestedRowData']->required)->toBe(['text'])
+        ->and($schemas['NestedSettingsData']->required)->toBe(['mode']);
+});
+
+test('a response still lists no required fields', function () {
+    $schemas = collect($this->builder->buildAll())->keyBy(fn (OA\Schema $schema) => $schema->schema);
+
+    expect($schemas['Image']->required)->toBe(Generator::UNDEFINED);
+});
+
 test('a validation bound is the limit of the schema type Laravel applies it to', function () {
     $schemas = collect($this->builder->buildAll())->keyBy(fn (OA\Schema $schema) => $schema->schema);
     $properties = collect($schemas['LimitsRequest']->properties)->keyBy('property');
